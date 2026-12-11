@@ -7,7 +7,7 @@ import time
 import unicodedata
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -27,13 +27,13 @@ app.add_middleware(
 
 START_TIME = time.time()
 
-NCT_BASE_URL = "https://www.nhaccuatui.com"
+NCT_WEB_URL = "https://www.nhaccuatui.com"
+NCT_GRAPH_URL = "https://graph.nhaccuatui.com"
 NCT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/124.0.0.0 Safari/537.36"
 )
-NCT_DEFAULT_LYRIC_KEY = b"Lyr1cjust4nct"
 
 # Cache: track_id (nct_<key>) -> (stream_url, http_headers, song_key, expires_at)
 STREAM_CACHE: Dict[str, Tuple[str, dict, str, float]] = {}
@@ -134,8 +134,6 @@ def score_nct_track(
 
     # 2. Điểm khớp tên ca sĩ (ưu tiên cao nhất khi người dùng nói kèm tên ca sĩ)
     if norm_target_artist:
-        # Tách danh sách nhiều ca sĩ của bài hát (ngăn bởi dấu phẩy / ft / feat / &) để so từng người chính xác,
-        # tránh nhầm "Lệ Quyên" với "Mai Lệ Quyên"!
         raw_singers = re.split(r"[,/&]|\b(?:ft|feat|va|voi|cung)\b", cand_artist, flags=re.IGNORECASE)
         norm_singers = [normalize_vn(sg) for sg in raw_singers if normalize_vn(sg)]
         artist_tokens = [t for t in norm_target_artist.split() if len(t) > 1]
@@ -146,28 +144,26 @@ def score_nct_track(
             for sg in norm_singers
             if len(sg) >= 4
         )
-        all_tokens_match = bool(artist_tokens) and any(
-            all(t in sg.split() for t in artist_tokens) and len(sg.split()) <= len(artist_tokens) + 1
+        tokens_singer_match = bool(artist_tokens) and any(
+            all(t in sg.split() for t in artist_tokens) and sg.split()[0] == artist_tokens[0]
             for sg in norm_singers
         )
-        combined_words = set(norm_combined.split())
 
         if exact_singer_match:
             score += 320.0
         elif prefix_singer_match:
             score += 295.0
-        elif artist_tokens and any(all(t in sg.split() for t in artist_tokens) and sg.split()[0] == artist_tokens[0] for sg in norm_singers):
+        elif tokens_singer_match:
             score += 265.0
         elif norm_target_artist in norm_title:
-            # Trường hợp tiêu đề bài hát ghi luôn tên ca sĩ (vd: "Duyên Phận - Lệ Quyên")
             score += 220.0
         else:
-            # Khác ca sĩ người dùng yêu cầu -> trừ điểm rất nặng để chỉ chọn khi trên NCT hoàn toàn không có bản của ca sĩ đó
+            # Khác ca sĩ người dùng yêu cầu -> trừ điểm rất nặng để chỉ chọn khi trên NCT không có bản của ca sĩ đó
             score -= 220.0
 
     # 3. Trừ điểm bản karaoke / beat / mashup / remix nếu người dùng không yêu cầu
     heavy_penalties = ["karaoke", "beat", "instrumental", "nhac song", "mash up", "mashup", "interlude", "che "]
-    light_penalties = ["remix", "dj ", "lofi", "slowed", "cover"]
+    light_penalties = ["remix", "dj ", "lofi", "slowed", "cover", "chinese ver"]
     for kw in heavy_penalties:
         if kw in norm_combined and kw not in norm_song and kw not in norm_target_artist:
             score -= 55.0
@@ -183,78 +179,39 @@ def score_nct_track(
 
 
 # =====================================================================
-#  Bộ giải mã dữ liệu NhacCuaTui (Nuxt SSR + RC4 Timed Lyric)
+#  Giao tiếp trực tiếp REST API JSON `graph.nhaccuatui.com`
+#  (Không bị GeoIP redirect trên server Cloud US/Singapore của Render!)
 # =====================================================================
 
-def _http_get_bytes(url: str, timeout: int = 12) -> bytes:
+def _nct_headers(is_json_post: bool = False) -> Dict[str, str]:
+    h = {
+        "User-Agent": NCT_USER_AGENT,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Encoding": "gzip",
+        "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8",
+        "Origin": NCT_WEB_URL,
+        "Referer": f"{NCT_WEB_URL}/",
+        # Spoof VN forwarded IP header so NCT API always serves full Vietnamese catalog on overseas cloud IPs
+        "X-Forwarded-For": "14.161.22.108",
+    }
+    if is_json_post:
+        h["Content-Type"] = "application/json"
+    return h
+
+
+def _http_request_bytes(url: str, method: str = "GET", json_body: Optional[dict] = None, timeout: int = 12) -> bytes:
+    data_bytes = json.dumps(json_body).encode("utf-8") if json_body is not None else None
     req = urllib.request.Request(
         url,
-        headers={
-            "User-Agent": NCT_USER_AGENT,
-            "Referer": f"{NCT_BASE_URL}/",
-            "Accept": "text/html,application/xhtml+xml,application/json,*/*;q=0.8",
-            "Accept-Encoding": "gzip",
-        },
+        data=data_bytes,
+        method=method,
+        headers=_nct_headers(is_json_post=(json_body is not None)),
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read()
         if raw[:2] == b"\x1f\x8b":
             raw = gzip.decompress(raw)
         return raw
-
-
-def _unflatten_nuxt_payload(arr: list) -> Any:
-    """Giải nén mảng JSON phẳng `__NUXT_DATA__` của NhacCuaTui thành dict chuẩn."""
-    memo: Dict[int, Any] = {}
-
-    def resolve(idx: Any) -> Any:
-        if not isinstance(idx, int) or idx < 0 or idx >= len(arr):
-            return idx
-        if idx in memo:
-            return memo[idx]
-        val = arr[idx]
-        if isinstance(val, list):
-            if (
-                len(val) == 2
-                and isinstance(val[0], str)
-                and val[0] in ("ShallowReactive", "Reactive", "Ref", "EmptyShallowRef", "ShallowRef")
-            ):
-                res = resolve(val[1])
-                memo[idx] = res
-                return res
-            res_list: list = []
-            memo[idx] = res_list
-            for item in val:
-                res_list.append(resolve(item))
-            return res_list
-        if isinstance(val, dict):
-            res_dict: dict = {}
-            memo[idx] = res_dict
-            for k, v in val.items():
-                res_dict[k] = resolve(v)
-            return res_dict
-        memo[idx] = val
-        return val
-
-    return resolve(0)
-
-
-def _extract_nuxt_data(html: str) -> Optional[dict]:
-    m = re.search(r'<script[^>]*id="__NUXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
-    raw_json = m.group(1).strip() if m else ""
-    if not raw_json:
-        for sc in re.findall(r"<script[^>]*>(.*?)</script>", html, re.S):
-            sc_s = sc.strip()
-            if sc_s.startswith('[["ShallowReactive"'):
-                raw_json = sc_s
-                break
-    if not raw_json:
-        return None
-    arr = json.loads(raw_json)
-    if not isinstance(arr, list):
-        return None
-    unflattened = _unflatten_nuxt_payload(arr)
-    return unflattened if isinstance(unflattened, dict) else None
 
 
 def _rc4_decrypt(key: bytes, encrypted: bytes) -> bytes:
@@ -275,47 +232,53 @@ def _rc4_decrypt(key: bytes, encrypted: bytes) -> bytes:
     return bytes(out)
 
 
-# =====================================================================
-#  Tìm kiếm & Lấy stream MP3 + Lyric LRC từ NhacCuaTui
-# =====================================================================
-
-def _nct_search_candidates(query: str) -> List[dict]:
-    """Lấy tối đa 30 bài hát từ trang tìm kiếm bài hát của NhacCuaTui."""
-    url = f"{NCT_BASE_URL}/search?key={urllib.parse.quote(query)}&t=songs"
-    html = _http_get_bytes(url, timeout=12).decode("utf-8", errors="ignore")
-    nuxt = _extract_nuxt_data(html)
-    if not nuxt:
-        return []
-
-    data_block = nuxt.get("data") or {}
-    cat_res = data_block.get("search-category-result") or {}
-    inner = cat_res.get("data") or {}
-
+def _nct_search_candidates(query: str, pagesize: int = 30) -> List[dict]:
+    """Gọi trực tiếp API `/api/v1/search/song` của `graph.nhaccuatui.com`."""
+    encoded_kw = urllib.parse.quote(query)
+    url = f"{NCT_GRAPH_URL}/api/v1/search/song?keyword={encoded_kw}&pageindex=1&pagesize={pagesize}&correct=false"
+    payload = {
+        "keyword": encoded_kw,
+        "pageindex": 1,
+        "pagesize": pagesize,
+        "isShowLoading": False,
+    }
+    raw = _http_request_bytes(url, method="POST", json_body=payload, timeout=12)
+    res = json.loads(raw.decode("utf-8", errors="ignore"))
     songs: List[dict] = []
-    if isinstance(inner, dict):
-        raw_songs = inner.get("songs") or []
-        if isinstance(raw_songs, list):
-            songs.extend(s for s in raw_songs if isinstance(s, dict) and s.get("key"))
-    elif isinstance(inner, list):
-        songs.extend(s for s in inner if isinstance(s, dict) and s.get("key"))
+    if res.get("code") == 0:
+        data = res.get("data") or {}
+        if isinstance(data, dict):
+            raw_songs = data.get("songs") or []
+            if isinstance(raw_songs, list):
+                songs.extend(s for s in raw_songs if isinstance(s, dict) and s.get("key"))
+
+    # Dự phòng thêm `/api/v3/search/all` nếu `correct=false` chưa khớp từ khóa gõ sai chính tả
+    if not songs:
+        url_all = f"{NCT_GRAPH_URL}/api/v3/search/all?keyword={encoded_kw}&correct=true"
+        raw_all = _http_request_bytes(
+            url_all,
+            method="POST",
+            json_body={"keyword": query, "isShowLoading": False},
+            timeout=12,
+        )
+        res_all = json.loads(raw_all.decode("utf-8", errors="ignore"))
+        if res_all.get("code") == 0:
+            adata = res_all.get("data") or {}
+            if isinstance(adata, dict):
+                for s in adata.get("songs") or []:
+                    if isinstance(s, dict) and s.get("key"):
+                        songs.append(s)
 
     return songs
 
 
 def _nct_get_song_detail(song_key: str) -> Optional[dict]:
-    """Lấy chi tiết bài hát NhacCuaTui (bao gồm danh sách streamURL 128/320kbps và LyricDetail)."""
-    url = f"{NCT_BASE_URL}/song/{urllib.parse.quote(song_key)}"
-    html = _http_get_bytes(url, timeout=12).decode("utf-8", errors="ignore")
-    nuxt = _extract_nuxt_data(html)
-    if not nuxt:
-        return None
-    data_block = nuxt.get("data") or {}
-    detail = data_block.get(f"dataDetail:{song_key}")
-    if isinstance(detail, dict):
-        return detail
-    for k, v in data_block.items():
-        if k.startswith("dataDetail:") and isinstance(v, dict):
-            return v
+    """Gọi trực tiếp `/api/v1/song/detail/{key}` trên `graph.nhaccuatui.com`."""
+    url = f"{NCT_GRAPH_URL}/api/v1/song/detail/{urllib.parse.quote(song_key)}"
+    raw = _http_request_bytes(url, method="GET", timeout=10)
+    res = json.loads(raw.decode("utf-8", errors="ignore"))
+    if res.get("code") == 0 and isinstance(res.get("data"), dict):
+        return res["data"]
     return None
 
 
@@ -335,7 +298,6 @@ def _nct_pick_stream_url(detail: dict) -> Optional[str]:
         if not isinstance(url, str) or not url.startswith("http"):
             continue
         q_type = str(item.get("type") or "")
-        # Ưu tiên 128kbps trước (rank 0), rồi 320kbps (rank 1), rồi các loại khác (rank 2)
         priority = 0 if q_type == "128" else (1 if q_type == "320" else 2)
         free_streams.append((priority, url))
 
@@ -346,60 +308,66 @@ def _nct_pick_stream_url(detail: dict) -> Optional[str]:
     return free_streams[0][1]
 
 
-def _nct_extract_and_cache_lyric(song_key: str, detail: dict) -> bool:
-    """Giải mã và lưu cache lời bài hát `.lrc` đồng bộ thời gian từ `LyricDetail` của NCT."""
-    lyric_detail = detail.get("LyricDetail")
-    if not isinstance(lyric_detail, dict):
-        return False
+def _nct_fetch_and_cache_lyric(song_key: str) -> Optional[str]:
+    """Gọi `/api/v1/song/lyric/detail?songKey=...` và giải mã RC4 `timedLyric` sang `.lrc`."""
+    now = time.time()
+    cached = LYRIC_CACHE.get(song_key)
+    if cached and cached[1] > now:
+        return cached[0]
 
-    timed_url = lyric_detail.get("timedLyric")
-    decrypt_key_str = lyric_detail.get("keyDecryptLyric") or "Lyr1cjust4nct"
-    if isinstance(timed_url, str) and timed_url.startswith("http"):
-        try:
-            raw_hex = _http_get_bytes(timed_url, timeout=8).decode("ascii", errors="ignore").strip()
-            if raw_hex:
-                # Nếu file đã là LRC text thuần (bắt đầu bằng '[')
-                if raw_hex.startswith("["):
-                    LYRIC_CACHE[song_key] = (raw_hex, time.time() + STREAM_CACHE_TTL)
-                    return True
-                # File mã hóa RC4 dạng hex của NhacCuaTui
-                enc_bytes = bytes.fromhex(raw_hex)
-                dec_bytes = _rc4_decrypt(decrypt_key_str.encode("utf-8"), enc_bytes)
+    try:
+        url = f"{NCT_GRAPH_URL}/api/v1/song/lyric/detail?songKey={urllib.parse.quote(song_key)}"
+        raw = _http_request_bytes(url, method="GET", timeout=8)
+        res = json.loads(raw.decode("utf-8", errors="ignore"))
+        if res.get("code") != 0 or not isinstance(res.get("data"), dict):
+            return None
+
+        ldata = res["data"]
+        timed_url = ldata.get("timedLyric")
+        decrypt_key = (ldata.get("keyDecryptLyric") or "Lyr1cjust4nct").encode("utf-8")
+
+        if isinstance(timed_url, str) and timed_url.startswith("http"):
+            lrc_raw = _http_request_bytes(timed_url, method="GET", timeout=8).decode("ascii", errors="ignore").strip()
+            if lrc_raw:
+                if lrc_raw.startswith("["):
+                    LYRIC_CACHE[song_key] = (lrc_raw, now + STREAM_CACHE_TTL)
+                    return lrc_raw
+                enc_bytes = bytes.fromhex(lrc_raw)
+                dec_bytes = _rc4_decrypt(decrypt_key, enc_bytes)
                 lrc_text = dec_bytes.decode("utf-8", errors="ignore").strip()
                 if "[" in lrc_text and "]" in lrc_text:
-                    LYRIC_CACHE[song_key] = (lrc_text, time.time() + STREAM_CACHE_TTL)
-                    return True
-        except Exception as e:
-            logger.debug("Không giải mã được timedLyric NCT cho %s: %s", song_key, e)
+                    LYRIC_CACHE[song_key] = (lrc_text, now + STREAM_CACHE_TTL)
+                    return lrc_text
+    except Exception as e:
+        logger.debug("Không tải/giải mã được lyric NCT cho %s: %s", song_key, e)
 
-    return False
+    return None
 
 
 def search_nhaccuatui(song: str, artist: str = "") -> Optional[dict]:
     """
-    Tìm bài hát DUY NHẤT trên NhacCuaTui (`nhaccuatui.com`).
-    Khi có `artist`, gộp kết quả tìm theo "bài hát + ca sĩ" và tìm theo "bài hát" (30 bài),
+    Tìm bài hát DUY NHẤT trên NhacCuaTui (`graph.nhaccuatui.com`).
+    Khi có `artist`, gộp kết quả tìm theo "bài hát + ca sĩ" và tìm theo "bài hát" (tới 60 bài),
     sau đó chấm điểm ưu tiên cao nhất cho bài khớp chính xác tên ca sĩ.
     """
     full_query = f"{song} {artist}".strip()
-    logger.info("Searching NhacCuaTui: song='%s', artist='%s' (query='%s')", song, artist, full_query)
+    logger.info("Searching NhacCuaTui Graph API: song='%s', artist='%s' (query='%s')", song, artist, full_query)
 
     candidates: List[dict] = []
     seen_keys = set()
 
     try:
-        for item in _nct_search_candidates(full_query):
+        for item in _nct_search_candidates(full_query, pagesize=30):
             k = item.get("key")
             if k and k not in seen_keys:
                 seen_keys.add(k)
                 candidates.append(item)
     except Exception as e:
-        logger.warning("NCT search error for '%s': %s", full_query, e)
+        logger.warning("NCT Graph search error for '%s': %s", full_query, e)
 
-    # Nếu có tên ca sĩ, tìm bổ sung theo riêng tên bài hát (30 kết quả) để không bỏ sót bản đúng ca sĩ
     if artist:
         try:
-            for item in _nct_search_candidates(song):
+            for item in _nct_search_candidates(song, pagesize=30):
                 k = item.get("key")
                 if k and k not in seen_keys:
                     seen_keys.add(k)
@@ -442,18 +410,19 @@ def search_nhaccuatui(song: str, artist: str = "") -> Optional[dict]:
         if not stream_url:
             logger.info(
                 "NCT song %s (%s - %s) has no free stream (VIP?), trying next...",
-                song_key, chosen.get("name"), chosen.get("artistName")
+                song_key, chosen.get("name"), chosen.get("artistName"),
             )
             continue
 
         track_id = f"nct_{song_key}"
         headers = {
             "User-Agent": NCT_USER_AGENT,
-            "Referer": f"{NCT_BASE_URL}/",
+            "Referer": f"{NCT_WEB_URL}/",
         }
         STREAM_CACHE[track_id] = (stream_url, headers, song_key, time.time() + STREAM_CACHE_TTL)
 
-        has_lrc = _nct_extract_and_cache_lyric(song_key, detail)
+        # Kiểm tra nhanh lyric LRC
+        has_lrc = _nct_fetch_and_cache_lyric(song_key) is not None
         lyric_url = f"/lyric/{track_id}.lrc" if has_lrc else ""
 
         title_out = detail.get("name") or chosen.get("name") or song
@@ -462,7 +431,7 @@ def search_nhaccuatui(song: str, artist: str = "") -> Optional[dict]:
 
         logger.info(
             "Selected NhacCuaTui [score=%.1f]: %s - %s (key=%s, lrc=%s)",
-            sc, title_out, artist_out, song_key, has_lrc
+            sc, title_out, artist_out, song_key, has_lrc,
         )
         return {
             "track_id": track_id,
@@ -496,7 +465,7 @@ def resolve_stream_for_play(track_id: str) -> Tuple[str, dict]:
 
     headers = {
         "User-Agent": NCT_USER_AGENT,
-        "Referer": f"{NCT_BASE_URL}/",
+        "Referer": f"{NCT_WEB_URL}/",
     }
     STREAM_CACHE[track_id] = (stream_url, headers, song_key, time.time() + STREAM_CACHE_TTL)
     return stream_url, headers
@@ -510,7 +479,7 @@ def resolve_stream_for_play(track_id: str) -> Tuple[str, dict]:
 def health():
     return {
         "status": "ok",
-        "service": "Otto Music Server (NhacCuaTui Exclusive)",
+        "service": "Otto Music Server (NhacCuaTui Graph API)",
         "sources": ["nhaccuatui"],
         "uptime": int(time.time() - START_TIME),
         "cached_tracks": len(STREAM_CACHE),
@@ -549,16 +518,10 @@ def get_lyric(track_id: str):
     if not track_id.startswith("nct_"):
         raise HTTPException(status_code=404, detail="Unsupported track_id")
     song_key = track_id[4:]
-    now = time.time()
-    cached = LYRIC_CACHE.get(song_key)
-    if cached and cached[1] > now:
-        return PlainTextResponse(content=cached[0], media_type="text/plain; charset=utf-8")
-
-    detail = _nct_get_song_detail(song_key)
-    if detail and _nct_extract_and_cache_lyric(song_key, detail):
-        return PlainTextResponse(content=LYRIC_CACHE[song_key][0], media_type="text/plain; charset=utf-8")
-
-    raise HTTPException(status_code=404, detail="No LRC lyric available")
+    lrc = _nct_fetch_and_cache_lyric(song_key)
+    if not lrc:
+        raise HTTPException(status_code=404, detail="No LRC lyric available")
+    return PlainTextResponse(content=lrc, media_type="text/plain; charset=utf-8")
 
 
 @app.get("/play/{track_id}.mp3")
@@ -571,7 +534,6 @@ def play_mp3(track_id: str):
         logger.error("Failed to resolve NCT stream for %s: %s", track_id, e)
         raise HTTPException(status_code=500, detail=f"Failed to fetch audio: {e}")
 
-    # Chuẩn hóa sang luồng MP3 CBR 128kbps 44.1kHz sạch (loại bỏ ID3 cover art lớn tránh đầy RAM ESP32)
     ffmpeg_cmd = [
         "ffmpeg",
         "-reconnect", "1",
@@ -654,8 +616,8 @@ def index():
 </head>
 <body>
   <div class="card">
-    <h2>🎵 Otto Music Server (NhacCuaTui Exclusive)</h2>
-    <p>Stream nhạc trực tiếp 100% từ <b>NhacCuaTui (nhaccuatui.com)</b> — ưu tiên đúng tên ca sĩ & hỗ trợ lời bài hát LRC:</p>
+    <h2>🎵 Otto Music Server (NhacCuaTui Graph API)</h2>
+    <p>Stream nhạc trực tiếp 100% từ <b>NhacCuaTui (graph.nhaccuatui.com)</b> — ưu tiên đúng tên ca sĩ & hỗ trợ lời bài hát LRC:</p>
     <input id="song" placeholder="Tên bài hát (vd: Diễm Xưa)" value="Diễm Xưa" />
     <input id="artist" placeholder="Ca sĩ (tùy chọn, vd: Khánh Ly)" value="Khánh Ly" />
     <button onclick="testSong()">Tìm & Phát thử</button>
